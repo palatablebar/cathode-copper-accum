@@ -11,6 +11,7 @@ from urllib.parse import parse_qs, urlparse
 from .dendrite_drift_gate import DosingFenceError
 from .pipeline import TankhousePipeline
 from .plating_grad_accum import EpochFenceError
+from .tank_cycle_reconcile import CycleConflictError, CycleIncompleteError, CycleNotFoundError
 from .tank_epoch_ledger import BatchKeyConflictError, EpochConflictError
 
 ROUTES_CATALOG: tuple[dict[str, str], ...] = (
@@ -35,6 +36,36 @@ ROUTES_CATALOG: tuple[dict[str, str], ...] = (
         "method": "POST",
         "path": "/api/v1/cells/parity",
         "summary": "Run six-mode numerical equivalence verification",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/cycles/register",
+        "summary": "Register a tank-cycle (槽次) window with cell/slot completeness rules",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/cycles/upload",
+        "summary": "Upload one idempotent resumable/out-of-order chunk to a tank cycle",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/cycles/plan",
+        "summary": "Preview load-aware cohort grouping decision with compatibility basis",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/cycles/parity",
+        "summary": "Run restart-resume parity, isolation, publish-gate, and grouping-basis scenario",
+    },
+    {
+        "method": "GET",
+        "path": "/api/v1/cycles/{cycle_id}",
+        "summary": "Cycle staging statistics and ledger last-result view",
+    },
+    {
+        "method": "POST",
+        "path": "/api/v1/cycles/{cycle_id}/finalize",
+        "summary": "Settle a complete cycle and persist peel report plus cohort basis",
     },
 )
 
@@ -121,12 +152,70 @@ class TankhouseHTTPDispatcher:
                 )
                 return (int(HTTPStatus.OK), result)
 
+            # ---- Tank-cycle (槽次) reconciliation API --------------------
+            # Accept the canonical /api/v1/cycles prefix plus descriptive or
+            # singular/plural aliases (/tank-cycles, /cycle, /tank-cycle).
+            cycle_path = path
+            for alias_prefix in (
+                "/api/v1/tank-cycles",
+                "/api/v1/tank-cycle",
+                "/api/v1/cycle",
+            ):
+                if cycle_path == alias_prefix or cycle_path.startswith(alias_prefix + "/"):
+                    cycle_path = "/api/v1/cycles" + cycle_path[len(alias_prefix):]
+                    break
+            cycle_parts = [part for part in cycle_path.split("/") if part]
+            if upper == "POST" and cycle_path == "/api/v1/cycles/register":
+                payload = self._decode_json(body)
+                if not str(payload.get("cycle_id", "")).strip():
+                    return (int(HTTPStatus.BAD_REQUEST), {"error": "cycle_id is required"})
+                return (int(HTTPStatus.OK), self._pipeline.cycle_register(payload))
+
+            if upper == "POST" and cycle_path == "/api/v1/cycles/upload":
+                payload = self._decode_json(body)
+                return (int(HTTPStatus.OK), self._pipeline.cycle_upload(payload))
+
+            if upper == "POST" and cycle_path == "/api/v1/cycles/plan":
+                payload = self._decode_json(body)
+                return (int(HTTPStatus.OK), self._pipeline.cycle_plan(payload))
+
+            if upper == "POST" and cycle_path == "/api/v1/cycles/parity":
+                payload = self._decode_json(body) if body.strip() else {}
+                return (
+                    int(HTTPStatus.OK),
+                    self._pipeline.cycle_narrative_demo(seed=int(payload.get("seed", 2611))),
+                )
+
+            if len(cycle_parts) == 4 and cycle_parts[:3] == ["api", "v1", "cycles"]:
+                cycle_id = cycle_parts[3]
+                if upper == "GET":
+                    return (int(HTTPStatus.OK), self._pipeline.cycle_status(cycle_id))
+
+            if len(cycle_parts) == 5 and cycle_parts[:3] == ["api", "v1", "cycles"] and cycle_parts[4] == "finalize":
+                cycle_id = cycle_parts[3]
+                if upper == "POST":
+                    payload = self._decode_json(body) if body.strip() else {}
+                    # Non-strict incomplete finalization is a 200 with
+                    # settled=false and the previous ledger result; strict mode
+                    # raises CycleIncompleteError, mapped to 409 below.
+                    result = self._pipeline.cycle_finalize(cycle_id, payload)
+                    return (int(HTTPStatus.OK), result)
+
             return (
                 int(HTTPStatus.NOT_FOUND),
                 {"error": f"route not found: {upper} {path}"},
             )
-        except (BatchKeyConflictError, EpochConflictError, EpochFenceError, DosingFenceError) as exc:
+        except (
+            BatchKeyConflictError,
+            EpochConflictError,
+            EpochFenceError,
+            DosingFenceError,
+            CycleConflictError,
+            CycleIncompleteError,
+        ) as exc:
             return (int(HTTPStatus.CONFLICT), {"error": str(exc)})
+        except CycleNotFoundError as exc:
+            return (int(HTTPStatus.NOT_FOUND), {"error": str(exc)})
         except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
             return (int(HTTPStatus.BAD_REQUEST), {"error": str(exc)})
 

@@ -11,6 +11,7 @@ from typing import Sequence
 from .copper_parity_probe import CopperParityProbeService
 from .http_api import create_http_server
 from .pipeline import PipelineConfig, TankhousePipeline, load_default_config
+from .tank_cycle_reconcile import run_narrative_scenario
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -42,6 +43,21 @@ def build_parser() -> argparse.ArgumentParser:
         default=":memory:",
         help="SQLite ledger path for fault replay.",
     )
+
+    cycle_cmd = sub.add_parser(
+        "cycle-demo",
+        aliases=[
+            "cycle-reconcile", "reconcile", "cycle-replay",
+            "cycle", "tank-cycle", "peel-reconcile",
+        ],
+        help="Run tank-cycle restart-resume peel parity, cohort isolation, publish-gate, and basis probe.",
+    )
+    cycle_cmd.add_argument(
+        "--db-path",
+        default=None,
+        help="SQLite path for the restart simulation (defaults to a temporary file).",
+    )
+    cycle_cmd.add_argument("--seed", type=int, default=2611, help="Deterministic scenario seed.")
 
     serve_cmd = sub.add_parser("serve", help="Start the stdlib ThreadingHTTPServer API.")
     serve_cmd.add_argument("--host", default="0.0.0.0", help="Bind host address.")
@@ -96,6 +112,13 @@ def execute_command(argv: Sequence[str] | None = None) -> tuple[int, dict[str, o
         probe = CopperParityProbeService()
         report = probe.run_fault_replay(db_path=args.db_path)
         return (0 if report.all_passed else 1, report.to_dict())
+
+    if args.command in (
+        "cycle-demo", "cycle-reconcile", "reconcile", "cycle-replay",
+        "cycle", "tank-cycle", "peel-reconcile",
+    ):
+        report = run_narrative_scenario(db_path=args.db_path, seed=args.seed)
+        return (0 if report["all_invariants_ok"] else 1, report)
 
     if args.command == "serve":
         pipeline = _pipeline_with_db(args.db_path)

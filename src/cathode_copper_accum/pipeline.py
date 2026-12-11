@@ -15,6 +15,10 @@ from .copper_parity_probe import CopperParityProbeService, generate_tankhouse_co
 from .dendrite_drift_gate import DendriteDriftGateService, DriftGateConfig, DriftSnapshot
 from .nodule_feature_norm import NoduleFeatureNormService, NormConfig, NormSnapshot
 from .plating_grad_accum import AccumConfig, GradSnapshot, PlatingGradAccumService
+from .tank_cycle_reconcile import (
+    TankCycleReconcileService,
+    run_narrative_scenario,
+)
 from .tank_epoch_ledger import EpochConflictError, TankEpochLedgerService
 
 
@@ -80,8 +84,14 @@ class TankhousePipeline:
             dosing_version=self._config.default_dosing_version,
         )
         self._ledger = TankEpochLedgerService(self._config.db_path)
+        self._cycles = TankCycleReconcileService(db_path=self._config.db_path)
         self._probe = CopperParityProbeService()
         self._bootstrap_state()
+
+    @property
+    def cycles(self) -> TankCycleReconcileService:
+        """Tank-cycle (槽次) peel-rate reconciliation and cohort grouping service."""
+        return self._cycles
 
     def _bootstrap_state(self) -> None:
         with self._lock:
@@ -100,6 +110,7 @@ class TankhousePipeline:
 
     def close(self) -> None:
         with self._lock:
+            self._cycles.close()
             self._ledger.close()
 
     def commit_cells(
@@ -237,6 +248,66 @@ class TankhousePipeline:
             else None
         )
         return self._probe.verify_six_mode_parity(parsed, self._grad.params, cutoff_ts, seed).to_dict()
+
+    # ---- Tank-cycle (槽次) peel-rate reconciliation -----------------------
+
+    def cycle_register(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Register a tank cycle with its cell roster and slot completeness rules."""
+        spec = self._cycles.register_cycle(dict(payload))
+        return {"cycle_id": spec.cycle_id, "status": "collecting", "spec": spec.to_dict()}
+
+    def cycle_upload(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Upload one idempotent, resumable chunk to a tank cycle."""
+        cycle_id = str(payload.get("cycle_id", "")).strip()
+        upload_key = str(payload.get("upload_key", "")).strip()
+        if not cycle_id:
+            raise ValueError("cycle_id is required")
+        if not upload_key:
+            raise ValueError("upload_key is required")
+        readings = payload.get("readings")
+        if not isinstance(readings, list):
+            raise ValueError("readings must be a list")
+        receipt = self._cycles.upload(
+            cycle_id,
+            readings,
+            upload_key=upload_key,
+            batch_key=payload.get("batch_key"),
+            chunk_seq=int(payload.get("chunk_seq", 0)),
+        )
+        return receipt.to_dict()
+
+    def cycle_status(self, cycle_id: str) -> dict[str, Any]:
+        """Return staging statistics and the ledger's current last-result view."""
+        return self._cycles.status(cycle_id).to_dict()
+
+    def cycle_plan(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Preview the load-aware cohort grouping decision and its basis."""
+        cycle_id = str(payload.get("cycle_id", "")).strip()
+        if not cycle_id:
+            raise ValueError("cycle_id is required")
+        decision = self._cycles.plan_cohorts(
+            cycle_id,
+            load_factor=None if payload.get("load_factor") is None else float(payload["load_factor"]),
+            pending_count=None if payload.get("pending_count") is None else int(payload["pending_count"]),
+            compute_capacity=None if payload.get("compute_capacity") is None else int(payload["compute_capacity"]),
+        )
+        return decision.to_dict()
+
+    def cycle_finalize(self, cycle_id: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """Finalize a complete cycle; incomplete cycles retain the previous ledger result."""
+        payload = payload or {}
+        settlement = self._cycles.finalize(
+            cycle_id,
+            load_factor=None if payload.get("load_factor") is None else float(payload["load_factor"]),
+            pending_count=None if payload.get("pending_count") is None else int(payload["pending_count"]),
+            compute_capacity=None if payload.get("compute_capacity") is None else int(payload["compute_capacity"]),
+            strict=bool(payload.get("strict", False)),
+        )
+        return settlement.to_dict()
+
+    def cycle_narrative_demo(self, seed: int = 2611) -> dict[str, Any]:
+        """Run the restart/resume, concurrency, gate, and cohort-basis narrative probe."""
+        return run_narrative_scenario(seed=seed)
 
     def run_demo_cycle(self) -> dict[str, Any]:
         """Execute a self-contained tankhouse demo with two epochs and parity audit."""

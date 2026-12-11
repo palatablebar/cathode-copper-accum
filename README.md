@@ -24,6 +24,10 @@ PYTHONPATH=src python3 -m cathode_copper_accum bench --items 1200 --batches 12
 # Run six-mode parity, idempotency, retraction, and fenced rollback replay
 PYTHONPATH=src python3 -m cathode_copper_accum fault-replay
 
+# Replay the night-shift restart incident: resume parity, old/new tank
+# isolation, empty/overdue handling, publish gate, and cohort grouping basis
+PYTHONPATH=src python3 -m cathode_copper_accum cycle-demo
+
 # Start the local HTTP API server
 PYTHONPATH=src python3 -m cathode_copper_accum serve --host 127.0.0.1 --port 8000
 ```
@@ -32,7 +36,7 @@ PYTHONPATH=src python3 -m cathode_copper_accum serve --host 127.0.0.1 --port 800
 
 In copper electrorefining tankhouses, starter-sheet cathode nodule growth and peel-rate anomalies depend on cell current density (A/m2), electrolyte Cu2+ and H2SO4 concentration, glue/thiourea additive dosing ratio, and cell voltage (mV). Telemetry arrives from multiple electrolytic cell banks in asynchronous micro-batches, out-of-order shards, or padded PLC frames containing offline cells and late assay retractions.
 
-`cathode_copper_accum` organizes the processing pipeline into seven physically isolated subpackages arranged as a strict DAG:
+`cathode_copper_accum` organizes the processing pipeline into eight physically isolated subpackages arranged as a strict DAG:
 
 | Subpackage | Responsibility |
 | --- | --- |
@@ -43,6 +47,7 @@ In copper electrorefining tankhouses, starter-sheet cathode nodule growth and pe
 | `dendrite_drift_gate` | Cross-batch dendrite short-circuit drift monitor, max-shifted exponential cell-bank weighting, anomalous tank quarantine, and dosing-version fencing. |
 | `tank_epoch_ledger` | SQLite WAL ledger (`tank_epochs`, `cathode_batches`, `retracted_cells`) with `BEGIN IMMEDIATE` optimistic epoch concurrency, idempotent batch keys, and rollback. |
 | `copper_parity_probe` | Six-mode parity verifier (`single`, `micro`, `full`, `shuffled`, `sharded`, `padded`), rollback/retraction fault-replay runner, and `tracemalloc` benchmark probe. |
+| `tank_cycle_reconcile` | Tank-cycle (槽次) peel-rate settlement: restart-resume/out-of-order parity with the whole-tank report, per-cell isolation of high-current legacy vs new tanks, empty-slot/overdue audit, collect-complete publish gate (ledger keeps the previous result), and load-aware homogeneous cohort grouping with persisted basis. See [docs/TANK_CYCLE_RECONCILE.md](docs/TANK_CYCLE_RECONCILE.md). |
 
 ## HTTP API and Configuration
 
@@ -56,6 +61,39 @@ Default parameters live in `config/defaults.json` and can be overridden via CLI 
 | `GET` | `/api/v1/cells/ledger` | Inspect ledger head, active peel-rate weights, quarantined banks, and recent batch records. |
 | `POST` | `/api/v1/cells/rollback` | Atomically roll back to a prior epoch, increment the fencing token, and restore downstream state. |
 | `POST` | `/api/v1/cells/parity` | Execute six-mode equivalence verification against supplied or synthetic tankhouse cohorts. |
+| `POST` | `/api/v1/cycles/register` | Register a tank-cycle (槽次) window with per-cell expected/empty slot rules. |
+| `POST` | `/api/v1/cycles/upload` | Upload one idempotent, resumable, out-of-order cycle chunk (`upload_key`). |
+| `GET` | `/api/v1/cycles/{cycle_id}` | Cycle staging statistics plus the ledger's current last-result view. |
+| `POST` | `/api/v1/cycles/plan` | Preview the load-aware homogeneous cohort grouping decision and its basis. |
+| `POST` | `/api/v1/cycles/{cycle_id}/finalize` | Settle a complete cycle; incomplete cycles keep serving the previous result. |
+| `POST` | `/api/v1/cycles/parity` | Run the restart-resume/isolation/gate/grouping-basis narrative probe. |
+
+## Tank-Cycle Peel Reconciliation (槽次对账)
+
+The `tank_cycle_reconcile` package fixes the night-shift restart incident where
+resumed batch uploads produced peel rates that disagreed with the whole-tank
+report and high-current legacy tanks mixed into one batch biased new tanks.
+Key guarantees:
+
+- **Parity**: chunked, shuffled, sharded, and restart-resumed uploads over the
+  same canonical observation set yield identical per-cell peel rates and
+  `report_digest` versus a one-shot whole-cycle report (exact 32-digit
+  Decimal, slot-balanced aggregation).
+- **Cohort isolation**: cells settle independently; joint compute cohorts only
+  join matching `(cell_class, dosing_version, current_band)` cells. Legacy
+  high-current and new tanks are force-separated even at full load, and the
+  naive pooled drift is recorded as counterfactual evidence.
+- **Publish gate**: until every expected occupied slot is collected, the
+  ledger read returns the previous settled cycle's result
+  (`source="previous_cycle"`); partial figures stay in `staging`.
+- **Basis on entry**: every settlement persists the deterministic
+  `GroupingDecision` with machine-readable `BasisFactor` items and a Chinese
+  rationale in `tank_cycle_settlements` / `tank_cycle_specs`.
+
+Run `PYTHONPATH=src python3 -m cathode_copper_accum cycle-demo` for the full
+ten-check incident replay, or read
+[docs/TANK_CYCLE_RECONCILE.md](docs/TANK_CYCLE_RECONCILE.md) for the contract
+and acceptance mapping.
 
 ## Phase-2 Roadmap
 
