@@ -1,0 +1,10 @@
+services:
+  app:
+    build: .
+    ports:
+      - "18575:8000"
+    environment:
+      PYTHONPATH: /app/src
+      PYTHONUNBUFFERED: "1"
+      TANKHOUSE_DB_PATH: /tmp/cathode_copper_ledger.sqlite3
+    restart: unless-stopped

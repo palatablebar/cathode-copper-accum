@@ -1,0 +1,17 @@
+[build-system]
+requires = []
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cathode-copper-accum"
+version = "0.1.0"
+description = "Deterministic micro-batch gradient accumulation and permutation-invariant reduction for electrolytic copper starter-sheet nodule peel-rate modeling."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+cathode-copper-accum = "cathode_copper_accum.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
